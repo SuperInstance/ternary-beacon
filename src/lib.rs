@@ -168,7 +168,9 @@ impl Beacon {
 
     /// Set metadata.
     pub fn set_metadata(&mut self, key: &str, value: &str) {
-        self.message.metadata.insert(key.to_string(), value.to_string());
+        self.message
+            .metadata
+            .insert(key.to_string(), value.to_string());
     }
 }
 
@@ -230,7 +232,8 @@ impl BeaconScanner {
             }
         }
         // Sort by signal strength descending
-        self.detections.sort_by(|a, b| b.message.signal_strength.cmp(&a.message.signal_strength));
+        self.detections
+            .sort_by(|a, b| b.message.signal_strength.cmp(&a.message.signal_strength));
         &self.detections
     }
 
@@ -280,13 +283,11 @@ impl FilterCriterion {
                     Ternary::Positive
                 }
             }
-            FilterCriterion::HasMetadata(key, value) => {
-                match msg.metadata.get(key) {
-                    Some(v) if v == value => Ternary::Positive,
-                    Some(_) => Ternary::Neutral,
-                    None => Ternary::Negative,
-                }
-            }
+            FilterCriterion::HasMetadata(key, value) => match msg.metadata.get(key) {
+                Some(v) if v == value => Ternary::Positive,
+                Some(_) => Ternary::Neutral,
+                None => Ternary::Negative,
+            },
             FilterCriterion::MinSignal(min) => {
                 if msg.signal_strength >= *min {
                     Ternary::Positive
@@ -576,7 +577,10 @@ mod tests {
     fn beacon_metadata() {
         let mut b = Beacon::new(agent(1), 75, 100);
         b.set_metadata("region", "us-west");
-        assert_eq!(b.message.metadata.get("region"), Some(&"us-west".to_string()));
+        assert_eq!(
+            b.message.metadata.get("region"),
+            Some(&"us-west".to_string())
+        );
     }
 
     // -- BeaconScanner tests --
@@ -676,7 +680,10 @@ mod tests {
     #[test]
     fn filter_metadata_match() {
         let mut f = BeaconFilter::new();
-        f.add_criterion(FilterCriterion::HasMetadata("region".to_string(), "us-west".to_string()));
+        f.add_criterion(FilterCriterion::HasMetadata(
+            "region".to_string(),
+            "us-west".to_string(),
+        ));
         let msg = BeaconMessage::new(agent(1), 50, 100).with_metadata("region", "us-west");
         assert_eq!(f.apply(&msg), Ternary::Positive);
     }
