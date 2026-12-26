@@ -1,6 +1,6 @@
 # Ternary Beacon
 
-**Ternary Beacon** is a discovery and presence protocol for fleet agents — providing beacon broadcasting, scanning, registry management, ternary filtering of discovery signals, and signal strength estimation.
+**Ternary Beacon** is the in-memory part of a discovery and presence protocol for fleet agents — providing beacon broadcasting, scanning, registry management, ternary filtering of discovery signals, and signal strength estimation.
 
 ## Why It Matters
 
@@ -10,9 +10,9 @@ Distributed systems need service discovery: new agents must find existing ones, 
 
 ### Beacon Broadcasting
 
-Each agent broadcasts a `BeaconMessage`:
+Each agent builds a `BeaconMessage`. The crate does not send it anywhere; your transport does.
 
-```rust
+```text
 BeaconMessage {
     source: AgentId(u64),
     signal_strength: u32,        // 0-100
@@ -22,89 +22,68 @@ BeaconMessage {
 }
 ```
 
-Broadcast cost: **O(N)** where N = payload size. Timestamp enables staleness detection.
-
 ### Signal Strength Classification
 
-```
-None (0):     0-25     — unreachable
-Weak (1):     26-50    — marginal, high latency
-Medium (2):   51-75    — usable
-Strong (3):   76-100   — reliable
-Excellent (4): 100     — co-located / same host
+```text
+None:      0
+Weak:      1-25
+Medium:    26-50
+Strong:    51-75
+Excellent: 76 and above
 ```
 
-Classification: **O(1)** (integer comparison). Enables proximity-based agent clustering.
+`BeaconScanner` estimates distance as `100 / signal_strength` and keeps messages whose distance is within its scan range.
 
 ### Ternary Filtering
 
-Each beacon is classified by a ternary filter:
-
-```
-+1 (Positive): Include this agent — match capabilities, strong signal
- 0 (Neutral):  No opinion — include by default, monitor
--1 (Negative): Exclude this agent — incompatible, weak signal, banned
+```text
++1 (Positive): at least one criterion matched and none failed
+ 0 (Neutral):  there are no criteria
+-1 (Negative): a criterion failed
 ```
 
-Filter evaluation: **O(C)** where C = number of capability checks.
+`filter` keeps everything that is not Negative.
 
 ### Registry Management
 
-The `Registry` maintains discovered agents:
-
-```
-register(beacon)   → O(1) HashMap insert
-scan() → Vec<&Beacon> → O(N) iterate all
-scan_with_filter(filter) → Vec<&Beacon> → O(N · C)
-expire(timeout_secs) → removes stale entries → O(N)
-```
-
-Registry uses HashMap keyed by AgentId for O(1) lookup.
-
-### Heartbeat Integration
-
-Beacons integrate with heartbeat intervals:
-
-```
-every heartbeat_period:
-    broadcast(beacon_message)
-    scan_for_new_beacons()
-    expire_stale_entries()
-```
-
-Cycle cost: **O(B + N)** where B = broadcast targets, N = registered agents.
+`BeaconRegistry` keeps each agent's newest time and signal, and every capability it has announced. An entry older than the expiry time is inactive, and `prune` removes it.
 
 ## Quick Start
 
 ```rust
-use ternary_beacon::{AgentId, BeaconMessage, Registry};
+use ternary_beacon::{AgentId, BeaconFilter, BeaconMessage, BeaconRegistry, FilterCriterion};
 
-let mut registry = Registry::new();
 let beacon = BeaconMessage::new(AgentId(1), 85, 1000)
     .with_capability("gpio")
     .with_capability("i2c")
     .with_metadata("location", "engine_room");
 
-registry.register(beacon);
-let found = registry.scan_with_capability("gpio");
+let mut registry = BeaconRegistry::new(60);
+registry.register(&beacon);
+
+let mut filter = BeaconFilter::new();
+filter.add_criterion(FilterCriterion::HasCapability("gpio".into()));
+let found = filter.filter(std::slice::from_ref(&beacon));
 println!("GPIO-capable agents: {}", found.len());
+assert!(registry.is_active(AgentId(1), 1030));
 ```
 
 ## API
 
 | Type | Description |
 |------|-------------|
+| `Beacon` | An agent's own presence: range, capabilities, metadata |
 | `BeaconMessage` | Discovery broadcast with source, signal, capabilities, metadata |
 | `AgentId(u64)` | Unique agent identifier |
 | `SignalStrength` | None/Weak/Medium/Strong/Excellent (0-4) |
-| `Ternary` | Positive/Neutral/Negative filter result |
-| `Registry` | Agent registry with scan, filter, expire |
-
-Key methods: `register()`, `scan()`, `scan_with_capability()`, `scan_with_filter()`, `expire()`.
+| `BeaconScanner` | Picks the messages within range |
+| `BeaconFilter` / `FilterCriterion` / `Ternary` | Include or exclude by capability, metadata or signal |
+| `BeaconRegistry` | Known agents: `register`, `is_active`, `active_entries`, `prune` |
+| `ProtocolMessage` / `BeaconOp` | Announce, depart, query and response envelopes |
 
 ## Architecture Notes
 
-Ternary Beacon provides the discovery layer for fleet formation in SuperInstance. In γ + η = C, Positive (+1) filtering enables γ (growth — incorporating compatible agents) while Negative (-1) filtering implements η (avoidance — excluding incompatible or hostile agents). The Neutral (0) state allows passive observation before commitment. Integrates with `ternary-anchor` for persistent agent positioning and `node-agent` for heartbeat integration.
+Ternary Beacon provides the discovery layer for fleet formation in SuperInstance. In γ + η = C, Positive (+1) filtering enables γ (growth — incorporating compatible agents) while Negative (-1) filtering implements η (avoidance — excluding incompatible or hostile agents). The Neutral (0) state allows passive observation before commitment. It can sit beside `ternary-anchor` for agent positioning and `node-agent` for heartbeats; this crate has no code for either.
 
 See [ARCHITECTURE.md](https://github.com/SuperInstance/SuperInstance/blob/main/ARCHITECTURE.md) for fleet discovery architecture.
 

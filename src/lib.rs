@@ -1,11 +1,5 @@
 #![forbid(unsafe_code)]
-
-//! Discovery and presence protocol for fleet agents.
-//!
-//! Inspired by Oracle1's Beacon interconnection layer. Models how agents find
-//! each other in the fleet: broadcasting presence, scanning for nearby agents,
-//! maintaining a registry, ternary filtering of beacons, and signal strength
-//! estimation.
+#![doc = include_str!("../README.md")]
 
 use std::collections::HashMap;
 
@@ -69,25 +63,26 @@ impl BeaconMessage {
 pub enum SignalStrength {
     /// No signal or too far.
     None = 0,
-    /// Very weak signal (0-25).
+    /// Very weak signal (1-25).
     Weak = 1,
     /// Medium signal (26-50).
     Medium = 2,
     /// Strong signal (51-75).
     Strong = 3,
-    /// Excellent signal (76-100).
+    /// Excellent signal (76 and above).
     Excellent = 4,
 }
 
 impl SignalStrength {
-    /// Classify a raw signal value (0-100) into a category.
+    /// Classify a raw signal value into a category. Zero is no signal; values
+    /// above 100 count as 100.
     pub fn from_raw(raw: u32) -> Self {
         match raw {
-            0..=25 => SignalStrength::Weak,
+            0 => SignalStrength::None,
+            1..=25 => SignalStrength::Weak,
             26..=50 => SignalStrength::Medium,
             51..=75 => SignalStrength::Strong,
-            76..=100 => SignalStrength::Excellent,
-            _ => SignalStrength::None,
+            _ => SignalStrength::Excellent,
         }
     }
 
@@ -168,7 +163,9 @@ impl Beacon {
 
     /// Set metadata.
     pub fn set_metadata(&mut self, key: &str, value: &str) {
-        self.message.metadata.insert(key.to_string(), value.to_string());
+        self.message
+            .metadata
+            .insert(key.to_string(), value.to_string());
     }
 }
 
@@ -208,29 +205,31 @@ impl BeaconScanner {
     }
 
     /// Scan a set of beacon messages, keeping those within range.
+    ///
+    /// The distance estimate is `100 / signal_strength`, so a stronger signal is
+    /// closer. A message is kept when that distance is at most `scan_range`.
+    /// A signal of zero is never detected.
     pub fn scan(&mut self, messages: &[BeaconMessage]) -> &[DetectedBeacon] {
         self.detections.clear();
         for msg in messages {
             if msg.source == self.agent_id {
                 continue; // don't detect self
             }
-            if msg.signal_strength <= self.scan_range {
-                let signal_class = SignalStrength::from_raw(msg.signal_strength);
-                // Simple distance estimate: inverse of signal strength
-                let distance = if msg.signal_strength > 0 {
-                    100 / msg.signal_strength
-                } else {
-                    100
-                };
+            // Zero has no distance: there is nothing to hear.
+            let Some(distance) = 100u32.checked_div(msg.signal_strength) else {
+                continue;
+            };
+            if distance <= self.scan_range {
                 self.detections.push(DetectedBeacon {
                     message: msg.clone(),
-                    signal_class,
+                    signal_class: SignalStrength::from_raw(msg.signal_strength),
                     distance_estimate: distance,
                 });
             }
         }
         // Sort by signal strength descending
-        self.detections.sort_by(|a, b| b.message.signal_strength.cmp(&a.message.signal_strength));
+        self.detections
+            .sort_by_key(|d| std::cmp::Reverse(d.message.signal_strength));
         &self.detections
     }
 
@@ -280,13 +279,10 @@ impl FilterCriterion {
                     Ternary::Positive
                 }
             }
-            FilterCriterion::HasMetadata(key, value) => {
-                match msg.metadata.get(key) {
-                    Some(v) if v == value => Ternary::Positive,
-                    Some(_) => Ternary::Neutral,
-                    None => Ternary::Negative,
-                }
-            }
+            FilterCriterion::HasMetadata(key, value) => match msg.metadata.get(key) {
+                Some(v) if v == value => Ternary::Positive,
+                _ => Ternary::Negative,
+            },
             FilterCriterion::MinSignal(min) => {
                 if msg.signal_strength >= *min {
                     Ternary::Positive
@@ -331,7 +327,7 @@ impl BeaconFilter {
     }
 
     /// Filter a list of beacon messages, keeping only those with non-negative results.
-    pub fn filter<'a>(&'a self, messages: &'a [BeaconMessage]) -> Vec<&BeaconMessage> {
+    pub fn filter<'a>(&'a self, messages: &'a [BeaconMessage]) -> Vec<&'a BeaconMessage> {
         messages
             .iter()
             .filter(|m| !matches!(self.apply(m), Ternary::Negative))
@@ -375,7 +371,8 @@ impl BeaconRegistry {
         }
     }
 
-    /// Register or update a beacon sighting.
+    /// Register or update a beacon sighting. Time and signal come from the
+    /// newest message seen; capabilities from all messages accumulate.
     pub fn register(&mut self, msg: &BeaconMessage) {
         let entry = self
             .entries
@@ -386,9 +383,11 @@ impl BeaconRegistry {
                 capabilities: Vec::new(),
                 signal_strength: 0,
             });
-        entry.last_seen = msg.timestamp;
-        entry.signal_strength = msg.signal_strength;
-        // Merge capabilities
+        // A late, older message must not turn the clock back.
+        if msg.timestamp >= entry.last_seen {
+            entry.last_seen = msg.timestamp;
+            entry.signal_strength = msg.signal_strength;
+        }
         for cap in &msg.capabilities {
             if !entry.capabilities.contains(cap) {
                 entry.capabilities.push(cap.clone());
@@ -576,7 +575,10 @@ mod tests {
     fn beacon_metadata() {
         let mut b = Beacon::new(agent(1), 75, 100);
         b.set_metadata("region", "us-west");
-        assert_eq!(b.message.metadata.get("region"), Some(&"us-west".to_string()));
+        assert_eq!(
+            b.message.metadata.get("region"),
+            Some(&"us-west".to_string())
+        );
     }
 
     // -- BeaconScanner tests --
@@ -586,7 +588,7 @@ mod tests {
         let mut scanner = BeaconScanner::new(agent(2), 80);
         let msgs = vec![
             BeaconMessage::new(agent(1), 60, 100),
-            BeaconMessage::new(agent(3), 90, 100), // out of range
+            BeaconMessage::new(agent(3), 1, 100), // too faint: out of range
         ];
         let results = scanner.scan(&msgs);
         assert_eq!(results.len(), 1);
@@ -676,7 +678,10 @@ mod tests {
     #[test]
     fn filter_metadata_match() {
         let mut f = BeaconFilter::new();
-        f.add_criterion(FilterCriterion::HasMetadata("region".to_string(), "us-west".to_string()));
+        f.add_criterion(FilterCriterion::HasMetadata(
+            "region".to_string(),
+            "us-west".to_string(),
+        ));
         let msg = BeaconMessage::new(agent(1), 50, 100).with_metadata("region", "us-west");
         assert_eq!(f.apply(&msg), Ternary::Positive);
     }
