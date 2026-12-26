@@ -1,7 +1,8 @@
 [package]
 repository = "https://github.com/SuperInstance/ternary-beacon"
 name = "ternary-beacon"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
+exclude = ["docs/", ".github/"]
 license = "MIT"
 description = "Discovery and presence protocol for fleet agents using ternary filtering"
